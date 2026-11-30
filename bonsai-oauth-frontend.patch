@@ -1,0 +1,840 @@
+diff --git a/server/.env.example b/server/.env.example
+index a2f316c..2f7d7e6 100644
+--- a/server/.env.example
++++ b/server/.env.example
+@@ -179,3 +179,10 @@ DESCRIPTION='powered by The AT Protocol SDK for Python'
+ #RESEND_API_KEY=re_your-resend-api-key
+ #FROM_EMAIL=digest@getbonsai.org
+ #FROM_NAME=Bonsai Feed Digest
++
++# ----------------------------------------------------------
++# Bundled frontend (served by Flask at /app)
++# ----------------------------------------------------------
++# Open http://127.0.0.1:8090/app (not "localhost") so cookies and OAuth share one origin.
++# ALLOWED_ORIGIN=http://127.0.0.1:8090
++# FRONTEND_PATH=/app
+diff --git a/server/server/app.py b/server/server/app.py
+index 495094e..0d504fe 100644
+--- a/server/server/app.py
++++ b/server/server/app.py
+@@ -571,6 +571,10 @@ def _get_redirect_origin() -> str:
+     return allowed.replace("://localhost", "://127.0.0.1")
+ 
+ 
++# Where users land after Bluesky OAuth. Set FRONTEND_PATH=/app to use the bundled frontend.
++FRONTEND_PATH = os.environ.get('FRONTEND_PATH', '/feeds')
++
++
+ @app.route('/api/oauth/callback', methods=['GET'])
+ def oauth_callback():
+     """Handle the OAuth callback from the PDS after user authorization."""
+@@ -584,7 +588,7 @@ def oauth_callback():
+ 
+     if error:
+         logger.warning(f"OAuth callback error: {error}")
+-        return flask_redirect(f"{redirect_origin}/?error=oauth_denied")
++        return flask_redirect(f"{redirect_origin}{FRONTEND_PATH}?error=oauth_denied")
+ 
+     if not code or not state:
+         return jsonify({'error': 'Missing code or state'}), 400
+@@ -662,13 +666,244 @@ def oauth_callback():
+         if is_new_user:
+             redirect_params['signup'] = 'true'
+ 
+-        redirect_url = f"{redirect_origin}/feeds?{urlencode(redirect_params)}"
++        redirect_url = f"{redirect_origin}{FRONTEND_PATH}?{urlencode(redirect_params)}"
+ 
+         resp = flask_redirect(redirect_url)
+         return _set_session_cookie(resp, session_token)
+     except Exception as e:
+         logger.error(f"OAuth callback error: {e}", exc_info=True)
+-        return flask_redirect(f"{redirect_origin}/?error=oauth_failed")
++        return flask_redirect(f"{redirect_origin}{FRONTEND_PATH}?error=oauth_failed")
++
++
++# ---- Hosted frontend + hydrated feed posts ----
++_FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'static_frontend')
++
++
++@app.route('/app', methods=['GET'])
++def hosted_frontend():
++    """Serve the bundled single-file frontend (same origin as the API, so cookies and OAuth just work)."""
++    from flask import send_from_directory
++    return send_from_directory(_FRONTEND_DIR, 'index.html')
++
++
++@app.route('/api/user/feeds/<feed_id>/posts', methods=['GET', 'OPTIONS'])
++@require_auth
++def get_feed_posts(user, feed_id):
++    """Return a generated feed's posts, already hydrated, for custom frontends.
++
++    Same stored ranking that getFeedSkeleton serves to the Bluesky app, but with full post
++    views attached, plus any scalar per-post fields the generator stored (as `meta`).
++    """
++    import requests as _rq
++    try:
++        feed = UserFeeds.get_or_none((UserFeeds.id == feed_id) & (UserFeeds.user == user))
++        if not feed:
++            return jsonify({'error': 'Feed not found'}), 404
++        limit = max(1, min(request.args.get('limit', 25, type=int), 50))
++        start = max(0, request.args.get('cursor', 0, type=int))
++        row = UserFeed.select().where(
++            (UserFeed.user == user) & ((UserFeed.name == feed.id) | (UserFeed.name == 'personal'))
++        ).order_by(UserFeed.updated_at.desc()).first()
++        if not row:
++            return jsonify({'posts': [], 'total': 0, 'generated_at': None, 'cursor': None})
++        data = row.get_posts()
++        items = data.get('posts', []) if isinstance(data, dict) else (data or [])
++        generated_at = data.get('generated_at') if isinstance(data, dict) else None
++        page = items[start:start + limit]
++        uris, meta = [], {}
++        for it in page:
++            u = it.get('uri') if isinstance(it, dict) else it
++            if not isinstance(u, str):
++                continue
++            uris.append(u)
++            if isinstance(it, dict):
++                meta[u] = {k: v for k, v in it.items()
++                           if k != 'uri' and isinstance(v, (str, int, float, bool)) and len(str(v)) < 300}
++        hydrated = {}
++        for i in range(0, len(uris), 25):
++            r = _rq.get('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts',
++                        params=[('uris', u) for u in uris[i:i + 25]], timeout=15)
++            if r.ok:
++                for p in r.json().get('posts', []):
++                    hydrated[p['uri']] = p
++        out = [{'post': hydrated[u], 'meta': meta.get(u, {})} for u in uris if u in hydrated]
++        nxt = start + limit
++        return jsonify({'posts': out, 'total': len(items), 'generated_at': generated_at,
++                        'cursor': str(nxt) if nxt < len(items) else None})
++    except Exception as e:
++        logger.error(f"Error fetching feed posts: {e}", exc_info=True)
++        return jsonify({'error': 'Failed to fetch feed posts'}), 500
++
++
++_EXPLAIN_CACHE = {}
++
++_EXPLAIN_SYSTEM = (
++    "You explain why one post appears in a user's custom social media feed. "
++    "The feed is built from rules the user wrote themselves, not from their clicks. "
++    "Be concrete and plain. Ground every claim in the post text and the rules given. "
++    "Never claim to know the exact internal score or the user's behaviour. "
++    "Reply with JSON only, in this shape: "
++    '{"story": "one sentence, at most 25 words, saying what the post is about",'
++    ' "themes": [{"name": "1-2 words", "pct": 0-100}] (exactly 3, how strongly each theme shows in the post),'
++    ' "signals": [{"strength": "strong|medium|supporting", "title": "at most 6 words",'
++    ' "detail": "at most 25 words", "rule": "exact rule text it relates to, or null"}] (2 to 4),'
++    ' "matched_rules": [{"rule": "exact rule text", "relation": "matches|conflicts|none",'
++    ' "note": "at most 15 words"}] (one entry per rule given),'
++    ' "without": {"verdict": "likely|unlikely|uncertain",'
++    ' "text": "at most 40 words: if the matching rules were removed, would this post probably still appear?",'
++    ' "depends_on": ["up to 3 short phrases"]}}'
++)
++
++
++def _clean_explanation(raw, rule_texts):
++    """Validate and clamp the model's explanation so the frontend can trust its shape."""
++    def clip(v, n):
++        return str(v or '').strip()[:n]
++
++    themes = []
++    for t in (raw.get('themes') or [])[:4]:
++        try:
++            pct = max(0, min(100, int(round(float(t.get('pct', 0))))))
++        except Exception:
++            continue
++        name = clip(t.get('name'), 30)
++        if name:
++            themes.append({'name': name, 'pct': pct})
++
++    signals = []
++    for g in (raw.get('signals') or [])[:4]:
++        strength = g.get('strength') if g.get('strength') in ('strong', 'medium', 'supporting') else 'supporting'
++        rule = g.get('rule') if g.get('rule') in rule_texts else None
++        title = clip(g.get('title'), 80)
++        if title:
++            signals.append({'strength': strength, 'title': title, 'detail': clip(g.get('detail'), 240), 'rule': rule})
++
++    by_rule = {}
++    for m in raw.get('matched_rules') or []:
++        if m.get('rule') in rule_texts and m['rule'] not in by_rule:
++            rel = m.get('relation') if m.get('relation') in ('matches', 'conflicts', 'none') else 'none'
++            by_rule[m['rule']] = {'rule': m['rule'], 'relation': rel, 'note': clip(m.get('note'), 160)}
++    rules_out = [by_rule.get(t, {'rule': t, 'relation': 'none', 'note': ''}) for t in rule_texts]
++
++    w = raw.get('without') or {}
++    verdict = w.get('verdict') if w.get('verdict') in ('likely', 'unlikely', 'uncertain') else 'uncertain'
++    return {
++        'story': clip(raw.get('story'), 240),
++        'themes': themes[:3],
++        'signals': signals,
++        'matched_rules': rules_out,
++        'without': {
++            'verdict': verdict,
++            'text': clip(w.get('text'), 360),
++            'depends_on': [clip(d, 60) for d in (w.get('depends_on') or [])[:3] if clip(d, 60)],
++        },
++    }
++
++
++@app.route('/api/user/feeds/<feed_id>/posts/explain', methods=['POST', 'OPTIONS'])
++@limiter.limit("20 per minute")
++@require_auth
++def explain_feed_post(user, feed_id):
++    """Explain why one post is in a generated feed.
++
++    `facts` are things the server really has: the post's stored position, the ranking weights used,
++    candidate counts, and the post's own stats. `explanation` is a model's judgement of the post against
++    the feed's rules and sources. It is an estimate, not the stored score (the generator doesn't keep one).
++    """
++    import json as _json
++    import requests as _rq
++    from datetime import datetime, timezone
++    from server import config as _cfg
++    from server.curator_agent import _get_openai_client
++    try:
++        uri = (request.get_json(silent=True) or {}).get('uri')
++        if not isinstance(uri, str) or not uri.startswith('at://'):
++            return jsonify({'error': 'A post uri is required'}), 400
++        feed = UserFeeds.get_or_none((UserFeeds.id == feed_id) & (UserFeeds.user == user))
++        if not feed:
++            return jsonify({'error': 'Feed not found'}), 404
++        row = UserFeed.select().where(
++            (UserFeed.user == user) & ((UserFeed.name == feed.id) | (UserFeed.name == 'personal'))
++        ).order_by(UserFeed.updated_at.desc()).first()
++        if not row:
++            return jsonify({'error': 'This feed has not been generated yet'}), 404
++        data = row.get_posts()
++        items = data.get('posts', []) if isinstance(data, dict) else (data or [])
++        info = data if isinstance(data, dict) else {}
++        idx = next((i for i, it in enumerate(items)
++                    if (it.get('uri') if isinstance(it, dict) else it) == uri), None)
++        if idx is None:
++            return jsonify({'error': 'That post is not in this feed'}), 404
++        rec = items[idx] if isinstance(items[idx], dict) else {}
++
++        cache_key = (str(feed.id), uri, info.get('generated_at'))
++        if cache_key in _EXPLAIN_CACHE:
++            return jsonify(_EXPLAIN_CACHE[cache_key])
++
++        prefs = feed.get_preferences() or {}
++        rules = []
++        for key in ('preferences', 'exclusions'):
++            for r in prefs.get(key, []) or []:
++                if r.get('enabled', True) and r.get('content'):
++                    rules.append({'text': str(r['content'])[:300], 'level': r.get('importance')})
++        sources = [s.label for s in FeedSources.select().where(FeedSources.feed == feed).order_by(FeedSources.order_index)
++                   if getattr(s, 'is_enabled', True)]
++
++        post = {}
++        r = _rq.get('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts', params=[('uris', uri)], timeout=15)
++        if r.ok and r.json().get('posts'):
++            post = r.json()['posts'][0]
++        record = post.get('record') or {}
++        text = (record.get('text') or '')[:1200]
++        alts = [im.get('alt', '') for im in ((post.get('embed') or {}).get('images') or [])][:4]
++        created = record.get('createdAt') or post.get('indexedAt')
++        age_hours = None
++        try:
++            age_hours = round((datetime.now(timezone.utc) - datetime.fromisoformat(created.replace('Z', '+00:00'))).total_seconds() / 3600, 1)
++        except Exception:
++            pass
++        likes, reposts, replies = post.get('likeCount') or 0, post.get('repostCount') or 0, post.get('replyCount') or 0
++
++        facts = {
++            'position': idx + 1, 'total': len(items),
++            'weights': info.get('ranking_weights'),
++            'total_candidates': info.get('total_candidates'), 'filtered_candidates': info.get('filtered_candidates'),
++            'generated_at': info.get('generated_at'),
++            'age_hours': age_hours, 'likes': likes, 'reposts': reposts, 'replies': replies,
++            'engagement': likes + 3 * reposts + 2 * replies,
++            'rules': rules, 'sources': sources,
++            'recorded': {k: v for k, v in list(rec.items())[:12]
++                         if k != 'uri' and isinstance(v, (str, int, float, bool)) and len(str(v)) < 200},
++        }
++
++        explanation, error = None, None
++        try:
++            client = _get_openai_client()
++            resp = client.chat.completions.create(
++                model=_cfg.MODEL_NAME, temperature=0.2, response_format={'type': 'json_object'},
++                messages=[
++                    {'role': 'system', 'content': _EXPLAIN_SYSTEM},
++                    {'role': 'user', 'content': _json.dumps({
++                        'feed_name': feed.name, 'rules': rules, 'sources': sources,
++                        'post': {'author': (post.get('author') or {}).get('handle'), 'text': text,
++                                 'image_alt_text': alts, 'age_hours': age_hours,
++                                 'likes': likes, 'reposts': reposts, 'replies': replies},
++                        'position_in_feed': idx + 1, 'feed_size': len(items)})},
++                ])
++            explanation = _clean_explanation(_json.loads(resp.choices[0].message.content), [x['text'] for x in rules])
++        except Exception as e:
++            logger.warning(f"Explain model call failed: {e}")
++            error = 'The model explanation is unavailable right now.'
++
++        out = {'facts': facts, 'explanation': explanation, 'estimated': True, 'explanation_error': error}
++        if explanation:
++            if len(_EXPLAIN_CACHE) > 500:
++                _EXPLAIN_CACHE.clear()
++            _EXPLAIN_CACHE[cache_key] = out
++        return jsonify(out)
++    except Exception as e:
++        logger.error(f"Error explaining post: {e}", exc_info=True)
++        return jsonify({'error': 'Failed to explain this post'}), 500
+ 
+ 
+ # User preferences endpoints
+diff --git a/server/static_frontend/index.html b/server/static_frontend/index.html
+new file mode 100644
+index 0000000..605d4c6
+--- /dev/null
++++ b/server/static_frontend/index.html
+@@ -0,0 +1,548 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Bonsai</title>
++<link rel="preconnect" href="https://fonts.googleapis.com">
++<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
++<link href="https://fonts.googleapis.com/css2?family=Klee+One:wght@400;600&family=Newsreader:opsz,wght@6..72,400;6..72,600&family=Shippori+Mincho+B1:wght@600;800&family=Zen+Kaku+Gothic+New:wght@400;700&display=swap" rel="stylesheet">
++<style>
++:root{
++  --paper:#f2f0f1;--ink:#141a2e;--indigo:#1d2747;--on-indigo:#ece9f3;--sakura:#e9a3b4;--seal:#c24a68;
++  --moss:#55703f;--stone:#6c7180;--line:#d3cfd6;--wash:#e8e4ea;color-scheme:light;
++  --f-head:"Shippori Mincho B1","Hiragino Mincho ProN",Georgia,serif;
++  --f-ui:"Zen Kaku Gothic New","Hiragino Sans",system-ui,sans-serif;
++  --f-hand:"Klee One","Hiragino Maru Gothic ProN",cursive;
++  --f-read:Newsreader,Georgia,serif;
++}
++@media(prefers-color-scheme:dark){:root{--paper:#11131d;--ink:#e8e6ee;--indigo:#0c1124;--moss:#9cc07a;--stone:#9aa0b4;--line:#2b2f45;--wash:#1a1d2c;--seal:#e07a96}}
++*{box-sizing:border-box}
++html{scroll-behavior:smooth}
++body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 var(--f-ui)}
++button,input,textarea,select{font:inherit;color:inherit}
++button{cursor:pointer}
++:focus-visible{outline:2px solid var(--sakura);outline-offset:3px}
++.hide{display:none!important}
++.err{color:var(--seal);font-size:14px;min-height:1.2em;margin-top:6px}
++.stats{font-size:13px;color:var(--stone)}
++a{color:inherit;text-decoration-color:var(--sakura);text-underline-offset:3px}
++@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
++
++/* ---- sign-in ---- */
++.login{display:grid;grid-template-columns:1.1fr 1fr;min-height:100vh}
++@media(max-width:800px){.login{grid-template-columns:1fr}.login-art{min-height:42vh}}
++.login-art{background:var(--indigo);color:var(--on-indigo);position:relative;overflow:hidden;padding:48px}
++.login-art::before,.login-art::after{content:"";position:absolute;border-radius:0 100% 0 100%;background:var(--sakura);opacity:.14}
++.login-art::before{width:min(52vw,420px);aspect-ratio:1;right:-90px;top:-60px;transform:rotate(-24deg)}
++.login-art::after{width:min(30vw,240px);aspect-ratio:1;right:18%;bottom:-70px;transform:rotate(-24deg) scaleX(-1)}
++.login-art{display:flex;flex-direction:column;justify-content:flex-end}
++.login-art h1{position:relative;z-index:1}
++.login-art h1{font:800 clamp(56px,9vw,104px)/.95 var(--f-head);margin:0;letter-spacing:-.01em}
++.login-form{display:flex;flex-direction:column;justify-content:center;padding:48px;max-width:460px}
++.login-form h2{font:600 26px/1.2 var(--f-head);margin:0 0 8px}
++.login-form p{color:var(--stone);margin:0 0 22px;font-size:15px}
++.line-input{width:100%;background:none;border:0;border-bottom:2px solid var(--line);padding:10px 2px;font-size:18px;border-radius:0}
++.line-input:focus{outline:none;border-bottom-color:var(--seal)}
++.btn{background:var(--indigo);color:var(--on-indigo);border:0;border-radius:3px;padding:11px 20px;font-weight:700;margin-top:22px}
++.btn:hover{background:#2c3a66}
++.btn:disabled{opacity:.5;cursor:wait}
++.link{background:none;border:0;padding:0;color:var(--stone);text-decoration:underline;text-decoration-color:var(--sakura);text-underline-offset:3px}
++
++/* ---- app shell ---- */
++.top{display:flex;align-items:baseline;gap:16px;padding:14px 28px;background:var(--indigo);color:var(--on-indigo)}
++.top .mark{font:800 26px/1 var(--f-head);margin-right:auto}
++.top .who{font-size:14px;opacity:.8}
++.top .link{color:var(--on-indigo)}
++.hero{background:var(--indigo);color:var(--on-indigo);padding:18px 28px 40px;border-bottom:6px solid var(--sakura)}
++.hero-in{max-width:980px;margin:0 auto}
++.ask{display:block;font:600 clamp(26px,4vw,40px)/1.2 var(--f-head);margin:6px 0 18px}
++.promptwrap{display:flex;gap:22px;align-items:flex-end}
++#prompt{flex:1;background:none;border:0;border-bottom:2px solid var(--sakura);border-radius:0;font:400 clamp(19px,2.6vw,26px)/1.5 var(--f-hand);color:var(--on-indigo);resize:none;min-height:96px;padding:4px 2px}
++#prompt::placeholder{color:#9aa3c4}
++#prompt:focus{outline:none;border-bottom-color:#fff}
++.seal{flex:none;width:92px;height:92px;background:var(--seal);color:#fff;border:0;border-radius:4px;transform:rotate(-4deg);display:flex;flex-direction:column;align-items:center;justify-content:center;outline:2px solid #ffffffaa;outline-offset:-7px;transition:transform .2s}
++.seal:hover:not(:disabled){transform:rotate(0) scale(1.04)}
++.seal .leafmark{width:34px;height:34px;background:#fff;border-radius:0 34px 0 34px;transform:rotate(-24deg);margin-bottom:6px}
++.seal small{font:700 15px/1.2 var(--f-head)}
++.seal:disabled{opacity:.6;cursor:wait}
++.ideas{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
++.ideas button{background:transparent;border:1px solid #ffffff44;color:var(--on-indigo);border-radius:20px;padding:4px 14px;font-size:14px}
++.ideas button:hover{border-color:var(--sakura);color:var(--sakura)}
++.hero .err{color:#ffb3c4}
++
++/* ---- growth moment ---- */
++.growth{max-width:980px;margin:0 auto;padding:26px 28px 0;display:flex;align-items:center;gap:28px}
++.growth svg{width:170px;height:auto;flex:none;overflow:visible}
++.growth .cap{font:400 22px/1.4 var(--f-hand)}
++.growth .sub{color:var(--stone);font-size:14px;margin-top:4px}
++.g-p{fill:none;stroke:var(--ink);stroke-width:5;stroke-linecap:round;stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .8s ease}
++.g-br{stroke-width:3.4}
++.g-pot{fill:var(--indigo)}
++.g-leaf{fill:var(--sakura);opacity:0;transform-box:fill-box;transform-origin:center;transition:opacity .6s,transform .6s}
++
++/* ---- body ---- */
++.body{max-width:980px;margin:0 auto;padding:30px 28px 80px;display:grid;grid-template-columns:230px 1fr;gap:48px}
++@media(max-width:820px){.body{grid-template-columns:1fr;gap:28px}}
++.shelf h2{font:600 20px var(--f-head);margin:0 0 10px}
++.shelf ul{list-style:none;margin:0 0 22px;padding:0}
++.shelf li button{display:block;width:100%;text-align:left;background:none;border:0;padding:7px 0 7px 22px;position:relative;color:var(--stone);border-radius:0}
++.shelf li button::before{content:"";position:absolute;left:2px;top:13px;width:10px;height:10px;border-radius:0 10px 0 10px;background:var(--line);transform:rotate(-20deg)}
++.shelf li button[aria-current=true]{color:var(--ink);font-weight:700}
++.shelf li button[aria-current=true]::before{background:var(--moss)}
++details.tend{border-top:2px solid var(--ink);padding-top:10px}
++details.tend summary{font:600 18px var(--f-head);cursor:pointer;padding:4px 0}
++.tend h3{font:600 16px var(--f-head);margin:22px 0 4px}
++.tend .note{font:400 14px/1.4 var(--f-hand);color:var(--stone);margin:0 0 8px}
++.item{display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
++.item span.t{flex:1;word-break:break-word}
++.item .kind{font-size:12px;color:var(--moss);margin-left:6px}
++.x{background:none;border:0;color:var(--stone);font-size:18px;padding:0 4px}
++.add{display:flex;gap:6px;margin-top:8px}
++.add select,.add input{flex:1;min-width:0;background:var(--wash);border:0;border-radius:3px;padding:6px 8px;font-size:14px}
++.add select{flex:none;width:98px}
++.add button{background:none;border:1px solid var(--ink);border-radius:3px;padding:0 10px;font-weight:700;font-size:14px}
++select.lv{background:var(--wash);border:0;border-radius:3px;padding:4px;font-size:13px;width:100px}
++.tend select#preset{width:100%;background:var(--wash);border:0;border-radius:3px;padding:7px;font-size:14px}
++.tend label.chk{display:flex;gap:8px;align-items:center;font-size:14px;margin-top:14px}
++.bar{height:3px;background:var(--line);margin-top:10px}
++.bar i{display:block;height:100%;background:var(--seal);width:0;transition:width .4s}
++
++/* ---- feed on a branch ---- */
++.meta{font:400 15px var(--f-hand);color:var(--stone);margin:0 0 18px;min-height:1.4em}
++.trunk{position:relative;padding-left:38px}
++.trunk::before{content:"";position:absolute;left:11px;top:6px;bottom:0;width:3px;background:linear-gradient(var(--moss),var(--line));border-radius:2px}
++.post{position:relative;padding:0 0 30px}
++.post::before{content:"";position:absolute;left:-35px;top:6px;width:20px;height:20px;border-radius:0 20px 0 20px;background:var(--moss);transform:rotate(-24deg)}
++.post:nth-child(even)::before{transform:rotate(-24deg) scaleX(-1);background:var(--sakura)}
++.who2{font-weight:700}.who2 span{color:var(--stone);font-weight:400;margin-left:8px;font-size:14px}
++.txt{font:400 19px/1.5 var(--f-read);white-space:pre-wrap;margin:5px 0 8px;max-width:62ch}
++.post img{max-width:100%;max-height:360px;object-fit:cover;border-radius:2px;margin:4px 8px 4px 0}
++.counts{font-size:13px;color:var(--stone);display:flex;gap:16px;flex-wrap:wrap}
++.why{font:400 15px/1.45 var(--f-hand);color:var(--moss);margin-top:8px;padding-left:12px;border-left:3px solid var(--sakura)}
++.why .chip{display:inline-block;background:var(--wash);color:var(--ink);border-radius:10px;padding:0 9px;font:400 12px var(--f-ui);margin:2px 4px 0 0}
++.empty{font:400 20px/1.5 var(--f-hand);color:var(--stone);max-width:28ch}
++
++/* ---- explain post ---- */
++.counts{position:relative;align-items:center}
++.explain{margin-left:auto;display:inline-flex;align-items:center;gap:8px;background:var(--indigo);color:var(--on-indigo);border:0;border-radius:20px;padding:4px 14px 4px 5px;font:700 13px var(--f-ui)}
++.explain:hover{background:#2c3a66}
++.explain .ic{width:24px;height:24px;border-radius:50%;background:var(--on-indigo);display:inline-flex;align-items:flex-end;justify-content:center;gap:2px;padding-bottom:6px}
++.explain .ic i{width:3px;background:var(--indigo);border-radius:1px}
++.explain .ic i:nth-child(1){height:6px}.explain .ic i:nth-child(2){height:11px}.explain .ic i:nth-child(3){height:8px}
++.pop{position:absolute;right:0;bottom:calc(100% + 10px);width:min(340px,calc(100vw - 72px));background:var(--indigo);color:var(--on-indigo);border-radius:6px;box-shadow:0 14px 36px #0006;z-index:20;font-size:14px;line-height:1.45;text-align:left}
++.pop.down{bottom:auto;top:calc(100% + 10px)}
++.pop-h{display:flex;align-items:center;justify-content:space-between;padding:10px 12px 0 16px;font:400 15px var(--f-hand);color:var(--sakura)}
++.pop .x{color:var(--on-indigo);font-size:22px}
++.pop-b{padding:4px 16px 16px}
++.pop h4{font:800 21px/1.2 var(--f-head);margin:2px 0 6px}
++.pop p{margin:0 0 10px}
++.pop .stats{color:#aab2d0;font-size:12px}
++.glance{display:flex;justify-content:space-between;border-top:1px solid #ffffff2b;padding-top:10px;margin:12px 0 4px;font:600 13px var(--f-ui);color:#c8cde2}
++.th{display:grid;grid-template-columns:78px 1fr 38px;align-items:center;gap:10px;margin:7px 0;font-size:13px}
++.th i{display:block;height:5px;border-radius:3px;background:#ffffff22;overflow:hidden}
++.th b{display:block;height:100%;background:var(--sakura);border-radius:3px}
++.th em{font-style:normal;text-align:right;color:#c8cde2}
++.pop .link{color:var(--sakura);margin-top:6px;text-decoration-color:var(--sakura)}
++.empty-s{font:400 16px var(--f-hand);color:var(--stone)}
++.pop .empty-s{color:#c8cde2}
++
++dialog#dlg{border:0;padding:0;width:min(680px,94vw);max-height:88vh;border-radius:6px;background:var(--paper);color:var(--ink);box-shadow:0 24px 80px #000a}
++dialog#dlg[open]{display:flex;flex-direction:column}
++dialog#dlg::backdrop{background:#0c1124cc}
++.dlg-h{background:var(--indigo);color:var(--on-indigo);padding:22px 26px;display:flex;gap:16px;align-items:flex-start;border-bottom:5px solid var(--sakura)}
++.dlg-h h2{font:800 28px/1.15 var(--f-head);margin:0}
++.dlg-h p{font:400 17px/1.4 var(--f-hand);color:var(--sakura);margin:6px 0 0}
++.dlg-h button{margin-left:auto;flex:none;background:none;border:1px solid #ffffff55;color:var(--on-indigo);width:36px;height:36px;border-radius:50%;font-size:20px;line-height:1}
++.dlg-b{overflow:auto;padding:10px 26px 28px}
++details.acc{border-bottom:1px solid var(--line)}
++details.acc summary{display:flex;gap:16px;align-items:baseline;cursor:pointer;padding:16px 0;list-style:none}
++details.acc summary::-webkit-details-marker{display:none}
++details.acc summary::after{content:"+";font-size:24px;line-height:1;color:var(--stone)}
++details.acc[open] summary::after{content:"\2013"}
++.acc .n{font:800 22px var(--f-head);color:var(--moss);min-width:34px}
++.acc summary h3{font:600 20px/1.3 var(--f-head);margin:0;flex:1}
++.acc .in{padding:0 0 18px 50px}
++.acc .in p{margin:0 0 10px}
++.sig{border-left:4px solid var(--stone);padding:4px 0 4px 14px;margin:14px 0}
++.sig.strong{border-color:var(--seal)}.sig.medium{border-color:var(--moss)}
++.sig .k{font-size:13px;color:var(--stone)}
++.sig b{display:block;font-size:16px}
++.sig span.d{font-size:14px;color:var(--stone)}
++.rule{display:flex;gap:10px;align-items:baseline;padding:9px 0;border-bottom:1px dashed var(--line);font-size:15px}
++.rule .t{flex:1}.rule small{display:block;color:var(--stone);font-size:13px}
++.tag{display:inline-block;border-radius:10px;padding:0 9px;font-size:12px;background:var(--wash);white-space:nowrap;margin:2px 4px 0 0}
++.tag.match{background:var(--moss);color:var(--paper)}.tag.conf{background:var(--seal);color:#fff}
++.sub{font:600 16px var(--f-head);margin:20px 0 6px}
++.acc .th{grid-template-columns:90px 1fr 38px}
++.acc .th i{background:var(--line)}
++.acc .th b{background:var(--moss)}
++.acc .th em{color:var(--stone)}
++.est{font:400 14px/1.4 var(--f-hand);color:var(--stone)}
++.verdict{font:600 20px var(--f-head);margin:2px 0 6px}
++@media(max-width:560px){.acc .in{padding-left:0}.dlg-h,.dlg-b{padding-left:18px;padding-right:18px}}
++</style>
++</head>
++<body>
++
++<div class="login hide" id="loginView">
++  <section class="login-art">
++    <h1>Bonsai</h1>
++  </section>
++  <section class="login-form">
++    <h2>Sign in with Bluesky</h2>
++    <p>You’ll approve access on your own Bluesky server. Bonsai never sees your password.</p>
++    <input class="line-input" type="text" id="handle" placeholder="you.bsky.social" autocomplete="username" aria-label="Bluesky handle">
++    <div><button class="btn" id="loginBtn">Continue with Bluesky</button></div>
++    <div class="err" id="loginErr"></div>
++  </section>
++</div>
++
++<div class="hide" id="appView">
++  <header class="top">
++    <span class="mark">Bonsai</span><span class="who" id="who"></span><button class="link" id="logoutBtn">Sign out</button>
++  </header>
++
++  <section class="hero">
++    <div class="hero-in">
++      <label class="ask" for="prompt">What should your feed grow into?</label>
++      <div class="promptwrap">
++        <textarea id="prompt" placeholder="Mostly cute pet content. No ads, no sad stories, something to lighten my mood." maxlength="1000"></textarea>
++        <button class="seal" id="growBtn" aria-label="Grow feed from this prompt"><span class="leafmark" aria-hidden="true"></span><small>Grow</small></button>
++      </div>
++      <div class="ideas" id="ideas"></div>
++      <div class="err" id="planErr"></div>
++    </div>
++  </section>
++
++  <section class="growth hide" id="growth" aria-live="polite">
++    <svg viewBox="0 0 300 230" aria-hidden="true">
++      <path class="g-p" id="g-trunk" pathLength="1" d="M150 196 C138 160 178 142 150 108 S118 66 152 34"/>
++      <path class="g-p g-br" pathLength="1" d="M150 108 C190 100 214 92 244 64"/>
++      <path class="g-p g-br" pathLength="1" d="M144 146 C108 138 88 122 62 96"/>
++      <path class="g-p g-br" pathLength="1" d="M152 72 C124 64 110 50 98 30"/>
++      <circle class="g-leaf" cx="152" cy="30" r="15"/><circle class="g-leaf" cx="246" cy="60" r="17"/>
++      <circle class="g-leaf" cx="58" cy="92" r="16"/><circle class="g-leaf" cx="96" cy="26" r="13"/>
++      <circle class="g-leaf" cx="200" cy="88" r="11"/><circle class="g-leaf" cx="104" cy="128" r="11"/>
++      <path class="g-pot" d="M92 200 H208 L196 224 H104 Z"/>
++    </svg>
++    <div><div class="cap" id="growCap">Reading your prompt</div><div class="sub">Your feed will open here when it’s ready.</div></div>
++  </section>
++
++  <div class="body">
++    <aside class="shelf">
++      <h2>Your feeds</h2>
++      <ul id="feedList"></ul>
++      <details class="tend hide" id="tend">
++        <summary>Adjust this feed</summary>
++        <h3>Sources</h3><p class="note">Where posts are pulled from.</p>
++        <div id="srcList"></div>
++        <div class="add">
++          <select id="srcType" aria-label="Source type"><option value="search">Search</option><option value="hashtags">Hashtag</option></select>
++          <input type="text" id="srcVal" placeholder="term or tag" aria-label="Source value"><button id="srcAdd" aria-label="Add source">+</button>
++        </div>
++        <h3>Rules</h3><p class="note">Every candidate post is judged against these.</p>
++        <div id="ruleList"></div>
++        <div class="add">
++          <select id="ruleLvl" aria-label="Rule level"><option value="strongly_want">Always</option><option value="want">More</option><option value="dont_want">Less</option><option value="strongly_dont_want">Never</option></select>
++          <input type="text" id="ruleVal" placeholder="e.g. promotional posts" aria-label="Rule text"><button id="ruleAdd" aria-label="Add rule">+</button>
++        </div>
++        <h3>Ranking</h3>
++        <select id="preset" aria-label="Ranking style">
++          <option value="balanced">Balanced: 40 relevance, 30 popularity, 30 recency</option>
++          <option value="focused">Focused: 60 relevance, 25 popularity, 15 recency</option>
++          <option value="fresh">Fresh: 20 relevance, 20 popularity, 60 recency</option>
++          <option value="trending">Trending: 20 relevance, 60 popularity, 20 recency</option>
++          <option value="custom" disabled>Custom</option>
++        </select>
++        <label class="chk"><input type="checkbox" id="published"> Also show this feed in the Bluesky app</label>
++        <button class="btn" id="regenBtn">Save and regenerate</button>
++        <div class="bar hide" id="bar"><i id="barFill"></i></div>
++        <div class="stats" id="genStat"></div>
++        <div class="err" id="genErr"></div>
++      </details>
++    </aside>
++
++    <main>
++      <p class="meta" id="feedMeta"></p>
++      <div class="trunk" id="feed"><p class="empty">Write a prompt above and your first feed will open here.</p></div>
++      <div class="hide" id="moreRow" style="padding-left:38px"><button class="link" id="moreBtn">Show more posts</button></div>
++    </main>
++  </div>
++</div>
++
++<dialog id="dlg" aria-labelledby="dlgTitle">
++  <div class="dlg-h">
++    <div><h2 id="dlgTitle">About this recommendation</h2><p>What put this post in your feed.</p></div>
++    <button id="dlgClose" aria-label="Close">×</button>
++  </div>
++  <div class="dlg-b" id="dlgBody"></div>
++</dialog>
++
++<script>
++const $=id=>document.getElementById(id);
++const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
++const PRESETS={balanced:[.4,.3,.3],focused:[.6,.25,.15],fresh:[.2,.2,.6],trending:[.2,.6,.2]};
++const LV={strongly_want:'Always',want:'More',dont_want:'Less',strongly_dont_want:'Never'};
++const WANT=new Set(['strongly_want','want']);
++const IDEAS=['Wholesome pet videos, no sad stories','New research in machine learning, no hype','Local bike and transit news, nothing about cars'];
++let S={me:null,feeds:[],id:null,cursor:null,busy:false};
++
++async function api(path,opt={}){
++  let r;
++  try{r=await fetch(path,{credentials:'include',method:opt.method||'GET',headers:{'Content-Type':'application/json'},body:opt.body?JSON.stringify(opt.body):undefined})}
++  catch(x){const e=new Error('Can’t reach the Bonsai server from '+location.origin+'. Start it with DISABLE_STREAMS=true flask run, then open http://127.0.0.1:8090/app.');e.status=0;throw e}
++  let d=null;try{d=await r.json()}catch(x){}
++  if(!r.ok){
++    let m=d&&d.error;
++    if(!m){
++      if(r.status===404||r.status===405)m='Nothing at '+location.origin+' is answering Bonsai API requests (it returned '+r.status+'). This page has to be served by the Bonsai server: open http://127.0.0.1:8090/app.';
++      else if(r.status===429)m='Too many attempts. Wait a minute and try again.';
++      else if(r.status>=500)m='The server hit an error ('+r.status+'). The terminal running Flask will show why.';
++      else m='Request failed ('+r.status+').';
++    }
++    const e=new Error(m);e.status=r.status;throw e;
++  }
++  return d||{};
++}
++const cur=()=>S.feeds.find(f=>f.id===S.id);
++
++/* ---------- sign-in (Bluesky OAuth, handled by the server) ---------- */
++$('loginBtn').onclick=async()=>{
++  $('loginErr').textContent='';const h=$('handle').value.trim();if(!h)return;
++  $('loginBtn').disabled=true;
++  try{const d=await api('/api/oauth/authorize',{method:'POST',body:{handle:h}});location.href=d.redirect_url}
++  catch(e){$('loginErr').textContent=e.message;$('loginBtn').disabled=false}
++};
++$('handle').addEventListener('keydown',e=>{if(e.key==='Enter')$('loginBtn').click()});
++$('logoutBtn').onclick=async()=>{try{await api('/api/auth/logout',{method:'POST'})}catch(e){}location.reload()};
++
++async function init(){
++  const oauthErr=new URLSearchParams(location.search).get('error');
++  if(location.search)history.replaceState(null,'',location.pathname);
++  try{S.me=await api('/api/auth/me')}catch(e){
++    $('loginView').classList.remove('hide');
++    if(location.protocol==='file:')$('loginErr').textContent='You opened the HTML file directly. Start the Bonsai server and open http://127.0.0.1:8090/app instead.';
++    else if(oauthErr)$('loginErr').textContent=oauthErr==='oauth_denied'?'Sign-in was cancelled.':'Sign-in failed. Please try again.';
++    else if(e.status!==401&&e.status!==403)$('loginErr').textContent=e.message;
++    return;
++  }
++  $('appView').classList.remove('hide');$('who').textContent='@'+S.me.handle;
++  $('ideas').innerHTML=IDEAS.map(t=>`<button type="button">${esc(t)}</button>`).join('');
++  $('ideas').onclick=e=>{if(e.target.tagName==='BUTTON'){$('prompt').value=e.target.textContent;$('prompt').focus()}};
++  await loadFeeds(localStorage.getItem('bonsai_feed'));
++}
++
++/* ---------- feeds ---------- */
++async function loadFeeds(select,skipPosts){
++  const d=await api('/api/user/feeds');
++  S.feeds=(d.feeds||[]).map(f=>{f.preferences=f.preferences||{};f._rules=[...(f.preferences.preferences||[]),...(f.preferences.exclusions||[])];return f});
++  S.id=(S.feeds.find(f=>f.id===select)||S.feeds.find(f=>f.is_active)||S.feeds[S.feeds.length-1]||{}).id||null;
++  drawShelf();drawEditor();
++  if(S.id&&!skipPosts)loadPosts(true);
++}
++function drawShelf(){
++  $('feedList').innerHTML=S.feeds.length?S.feeds.map(f=>`<li><button data-f="${esc(f.id)}" aria-current="${f.id===S.id}">${esc(f.name)}</button></li>`).join(''):'<li class="stats">None yet.</li>';
++}
++$('feedList').onclick=e=>{const id=e.target.dataset.f;if(!id)return;S.id=id;try{localStorage.setItem('bonsai_feed',id)}catch(x){}drawShelf();drawEditor();loadPosts(true)};
++
++function weightsOf(f){const p=f.preferences;return[p.relevance_weight??.4,p.popularity_weight??.3,p.recency_weight??.3]}
++function drawEditor(){
++  const f=cur();$('tend').classList.toggle('hide',!f);if(!f)return;
++  $('srcList').innerHTML=(f.sources||[]).map((s,i)=>`<div class="item"><input type="checkbox" data-se="${i}" ${s.is_enabled!==false?'checked':''} aria-label="Use this source"><span class="t">${esc(s.label)}<span class="kind">${esc(s.type)}</span></span><button class="x" data-sx="${i}" aria-label="Remove source">×</button></div>`).join('')||'<div class="stats">No sources yet.</div>';
++  $('ruleList').innerHTML=f._rules.map((r,i)=>`<div class="item"><select class="lv" data-rl="${i}" aria-label="Rule level">${Object.entries(LV).map(([k,v])=>`<option value="${k}" ${r.importance===k?'selected':''}>${v}</option>`).join('')}</select><span class="t">${esc(r.content)}</span><button class="x" data-rx="${i}" aria-label="Remove rule">×</button></div>`).join('')||'<div class="stats">No rules yet.</div>';
++  const w=weightsOf(f),m=Object.entries(PRESETS).find(([k,v])=>v.every((x,i)=>Math.abs(x-w[i])<.01));
++  $('preset').value=m?m[0]:'custom';$('published').checked=!!f.is_active;
++}
++document.addEventListener('click',e=>{const t=e.target,f=cur();if(!f)return;
++  if(t.dataset.sx!==undefined){f.sources.splice(+t.dataset.sx,1);drawEditor()}
++  if(t.dataset.rx!==undefined){f._rules.splice(+t.dataset.rx,1);drawEditor()}});
++document.addEventListener('change',e=>{const t=e.target,f=cur();if(!f)return;
++  if(t.dataset.se!==undefined)f.sources[+t.dataset.se].is_enabled=t.checked;
++  if(t.dataset.rl!==undefined)f._rules[+t.dataset.rl].importance=t.value});
++$('preset').onchange=e=>{const f=cur(),p=PRESETS[e.target.value];if(!p)return;[f.preferences.relevance_weight,f.preferences.popularity_weight,f.preferences.recency_weight]=p};
++$('srcAdd').onclick=()=>{const f=cur(),v=$('srcVal').value.trim();if(!f||!v)return;const t=$('srcType').value,tag=v.replace(/^#/,'');
++  f.sources.push(t==='search'?{type:'search',label:'Search: '+v,config:{type:'search',value:v},is_enabled:true}:{type:'hashtags',label:'#'+tag,config:{type:'hashtags',hashtags:[tag]},is_enabled:true});
++  $('srcVal').value='';drawEditor()};
++$('ruleAdd').onclick=()=>{const f=cur(),v=$('ruleVal').value.trim();if(!f||!v)return;
++  f._rules.push({id:Date.now()+Math.random(),content:v,importance:$('ruleLvl').value,enabled:true});$('ruleVal').value='';drawEditor()};
++
++/* ---------- growth animation ---------- */
++function setGrowth(p,cap){
++  const c=x=>Math.max(0,Math.min(1,x));
++  $('g-trunk').style.strokeDashoffset=1-c(p/.35);
++  document.querySelectorAll('.g-br').forEach((el,i)=>el.style.strokeDashoffset=1-c((p-.3-.14*i)/.2));
++  document.querySelectorAll('.g-leaf').forEach((el,i)=>{const t=c((p-.5-.08*i)/.14);el.style.opacity=t;el.style.transform='scale('+(.3+.7*t)+')'});
++  if(cap)$('growCap').textContent=cap;
++}
++function showGrowth(on){$('growth').classList.toggle('hide',!on);if(on)setGrowth(0,'Reading your prompt')}
++
++/* ---------- generation (shared by the prompt flow and the editor) ---------- */
++async function runGeneration(feedId,onProgress){
++  const f=S.feeds.find(x=>x.id===feedId),w=f?weightsOf(f):[.4,.3,.3];
++  const j=await api('/api/feed/generate',{method:'POST',body:{feedId,ranking_weights:{relevance:w[0],popularity:w[1],recency:w[2]}}});
++  for(;;){
++    await new Promise(r=>setTimeout(r,1500));
++    const s=await api('/api/feed/job-status/'+j.jobId);
++    onProgress(s.progress||0,s.action||'Working');
++    if(s.complete){if(s.error)throw new Error(s.errorMessage||'Generation failed');return}
++  }
++}
++
++/* ---------- prompt -> plan -> create -> generate -> show ---------- */
++async function grow(){
++  const d=$('prompt').value.trim();$('planErr').textContent='';
++  if(S.busy)return;
++  if(d.length<10){$('planErr').textContent='Describe your feed in a sentence or two (at least 10 characters).';return}
++  S.busy=true;$('growBtn').disabled=true;showGrowth(true);
++  try{
++    setGrowth(.04,'Reading your prompt');
++    const g=await api('/api/generate-feed-from-description',{method:'POST',body:{description:d}});
++    const c=g.feed_config;setGrowth(.18,'Choosing sources and rules');
++    const mk=x=>({id:Date.now()+Math.random(),content:x.content,importance:x.importance,enabled:true});
++    const created=await api('/api/user/feeds',{method:'POST',body:{
++      name:c.name||'New feed',
++      sources:(c.sources||[]).map((s,i)=>({type:s.type,label:s.label,config:s.config,order_index:i})),
++      preferences:{preferences:(c.prioritize_preferences||[]).map(mk),exclusions:(c.exclude_preferences||[]).map(mk),relevance_weight:.4,popularity_weight:.3,recency_weight:.3},
++      timezone:Intl.DateTimeFormat().resolvedOptions().timeZone}});
++    await loadFeeds(created.feed_id,true);
++    try{localStorage.setItem('bonsai_feed',created.feed_id)}catch(e){}
++    await runGeneration(created.feed_id,(p,a)=>setGrowth(.22+.78*p/100,a));
++    setGrowth(1,'Your feed is ready');
++    await new Promise(r=>setTimeout(r,700));
++    $('prompt').value='';
++    await loadPosts(true);
++    document.querySelector('.body').scrollIntoView({behavior:'smooth'});
++  }catch(e){$('planErr').textContent=e.message}
++  showGrowth(false);S.busy=false;$('growBtn').disabled=false;
++}
++$('growBtn').onclick=grow;
++$('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey))grow()});
++
++/* ---------- editor: save and regenerate ---------- */
++async function save(){
++  const f=cur(),w=weightsOf(f);
++  const prefs={...f.preferences,preferences:f._rules.filter(r=>WANT.has(r.importance)),exclusions:f._rules.filter(r=>!WANT.has(r.importance)),relevance_weight:w[0],popularity_weight:w[1],recency_weight:w[2]};
++  await api('/api/user/feeds/'+encodeURIComponent(f.id),{method:'PUT',body:{
++    preferences:prefs,is_active:$('published').checked,
++    sources:(f.sources||[]).map(s=>({type:s.type,label:s.label,config:s.config||{},is_enabled:s.is_enabled!==false}))}});
++  f.preferences=prefs;f.is_active=$('published').checked;
++}
++$('regenBtn').onclick=async()=>{
++  const f=cur();if(!f||S.busy)return;S.busy=true;$('genErr').textContent='';$('regenBtn').disabled=true;$('bar').classList.remove('hide');
++  try{
++    await save();
++    await runGeneration(f.id,(p,a)=>{$('barFill').style.width=Math.max(4,p)+'%';$('genStat').textContent=a});
++    $('genStat').textContent='Done.';await loadPosts(true);
++  }catch(e){$('genErr').textContent=e.message}
++  $('bar').classList.add('hide');$('regenBtn').disabled=false;S.busy=false;
++};
++
++/* ---------- posts ---------- */
++async function loadPosts(reset){
++  const f=cur();if(!f)return;
++  if(reset){S.cursor=null;$('feed').innerHTML='<p class="empty">Loading your feed…</p>'}
++  try{
++    const d=await api('/api/user/feeds/'+encodeURIComponent(f.id)+'/posts?limit=25'+(S.cursor?'&cursor='+S.cursor:''));
++    if(reset)$('feed').innerHTML='';
++    $('feedMeta').textContent=d.generated_at?`${f.name}. ${d.total} posts, grown ${new Date(d.generated_at).toLocaleString()}.`:f.name;
++    if(reset&&!d.posts.length)$('feed').innerHTML='<p class="empty">Nothing here yet. Open “Adjust this feed” and choose Save and regenerate.</p>';
++    $('feed').insertAdjacentHTML('beforeend',d.posts.map(x=>card(x,f)).join(''));
++    S.cursor=d.cursor;$('moreRow').classList.toggle('hide',!d.cursor);
++  }catch(e){$('feed').innerHTML='<p class="err">'+esc(e.message)+'</p>'}
++}
++$('moreBtn').onclick=()=>loadPosts(false);
++function card({post:p,meta},f){
++  const a=p.author||{},imgs=(p.embed&&(p.embed.images||(p.embed.media&&p.embed.media.images)))||[];
++  const id=p.uri.split('/').pop(),m=Object.entries(meta||{});
++  return `<article class="post">
++    <div class="who2">${esc(a.displayName||a.handle)}<span>@${esc(a.handle)}, ${new Date((p.record&&p.record.createdAt)||p.indexedAt).toLocaleDateString()}</span></div>
++    <div class="txt">${esc(p.record&&p.record.text)}</div>
++    ${imgs.slice(0,2).map(im=>`<img src="${esc(im.thumb)}" alt="${esc(im.alt)}" loading="lazy">`).join('')}
++    <div class="counts"><span>${p.replyCount||0} replies</span><span>${p.repostCount||0} reposts</span><span>${p.likeCount||0} likes</span><a href="https://bsky.app/profile/${esc(a.handle)}/post/${esc(id)}" target="_blank" rel="noopener">Open on Bluesky</a><button class="explain" data-ex="${esc(p.uri)}" aria-haspopup="dialog"><span class="ic" aria-hidden="true"><i></i><i></i><i></i></span>Explain post</button></div>
++    <div class="why">Why it’s here: picked by “${esc(f.name)}”${m.length?'. '+m.map(([k,v])=>`<span class="chip">${esc(nice(k))} ${esc(v)}</span>`).join(''):'.'}</div>
++  </article>`;
++}
++/* ---------- explain post: quick popup and full dashboard ---------- */
++const EX=new Map();
++const nice=k=>String(k).replace(/^_+/,'').replace(/_/g,' ');
++const LVT={strongly_want:'Always show',want:'Show more',dont_want:'Show less',strongly_dont_want:'Never show'};
++const REL={matches:['Matches','match'],conflicts:['Conflicts','conf'],none:['Not related','']};
++const STR={strong:'Strong signal',medium:'Medium signal',supporting:'Supporting signal'};
++const VERDICT={likely:'Probably yes',unlikely:'Probably not',uncertain:'Hard to say'};
++function getExplain(uri){
++  const f=cur(),k=f.id+'|'+uri;
++  if(!EX.has(k))EX.set(k,api('/api/user/feeds/'+encodeURIComponent(f.id)+'/posts/explain',{method:'POST',body:{uri}}).catch(e=>{EX.delete(k);throw e}));
++  return EX.get(k);
++}
++function closePop(){document.querySelectorAll('.pop').forEach(p=>p.remove())}
++function ageText(h){if(h==null)return null;if(h<1)return'under an hour old';if(h<48)return'about '+Math.round(h)+' hours old';return'about '+Math.round(h/24)+' days old'}
++
++function quickHTML(d,uri){
++  const x=d.explanation,fa=d.facts;
++  if(!x)return `<h4>Where it ranks</h4><p>Number ${fa.position} of ${fa.total} in this feed.</p><p class="stats">${esc(d.explanation_error||'No model explanation for this post.')}</p><button class="link" data-full="${esc(uri)}">See full breakdown</button>`;
++  return `<h4>What’s the story?</h4><p>${esc(x.story)}</p>
++    <div class="glance"><span>At a glance</span><span>Theme mix</span></div>
++    ${x.themes.map(t=>`<div class="th"><span>${esc(t.name)}</span><i><b style="width:${t.pct}%"></b></i><em>${t.pct}%</em></div>`).join('')}
++    <p class="stats" style="margin-top:10px">Estimated by the model from the post and your rules.</p>
++    <button class="link" data-full="${esc(uri)}">See full breakdown</button>`;
++}
++async function openPop(btn){
++  const host=btn.parentElement,had=host.querySelector('.pop');closePop();if(had)return;
++  const pop=document.createElement('div');pop.className='pop';pop.setAttribute('role','dialog');pop.setAttribute('aria-label','Post explained');
++  if(btn.getBoundingClientRect().top<430)pop.classList.add('down');
++  pop.innerHTML='<div class="pop-h"><span>Post explained</span><button class="x" data-popx aria-label="Close">×</button></div><div class="pop-b"><p class="empty-s">Reading the post…</p></div>';
++  host.appendChild(pop);
++  try{const d=await getExplain(btn.dataset.ex);if(pop.isConnected)pop.querySelector('.pop-b').innerHTML=quickHTML(d,btn.dataset.ex)}
++  catch(e){if(pop.isConnected)pop.querySelector('.pop-b').innerHTML='<p>'+esc(e.message)+'</p>'}
++}
++
++function dialogHTML(d){
++  const x=d.explanation,fa=d.facts;
++  const w=fa.weights||{relevance:.4,popularity:.3,recency:.3};
++  const lvl=Object.fromEntries((fa.rules||[]).map(r=>[r.text,r.level]));
++  const sec=(n,title,body,open)=>`<details class="acc" ${open?'open':''}><summary><span class="n">${n}</span><h3>${title}</h3></summary><div class="in">${body}</div></details>`;
++  const bars=[['Relevance',w.relevance],['Popularity',w.popularity],['Recency',w.recency]].map(([l,v])=>{const p=Math.round((v||0)*100);return `<div class="th"><span>${l}</span><i><b style="width:${p}%"></b></i><em>${p}%</em></div>`}).join('');
++  const rec=Object.entries(fa.recorded||{});
++  const stats=[ageText(fa.age_hours),`${fa.likes} likes, ${fa.reposts} reposts, ${fa.replies} replies`].filter(Boolean).join('. ');
++  const funnel=(fa.total_candidates!=null)?`<p>${fa.total_candidates} candidate posts were fetched${fa.filtered_candidates!=null?`, ${fa.filtered_candidates} passed your rules`:''}, and this post sits at number ${fa.position} of the ${fa.total} kept.</p>`:`<p>This post sits at number ${fa.position} of the ${fa.total} in the feed.</p>`;
++  const rp=(fa.recorded||{})._relevance_priority;
++  const ranking=`<div class="sub">What the ranking used</div><p class="est">Recorded when the feed was generated.</p>${funnel}${rp!=null?`<p>The curator scored this post ${esc(rp)} out of 10 for relevance.</p>`:''}${bars}<p style="margin-top:10px">This post is ${esc(stats)}.</p>`;
++
++  if(!x){
++    return sec('01','Where this post sits',ranking,true)+`<p class="est" style="margin-top:16px">${esc(d.explanation_error||'No model explanation available.')}</p>`;
++  }
++  const s1=`<p>Bonsai chooses posts from the prompts, rules and sources you set, not from what you click. These are the ways this post lines up with them.</p>`+
++    (x.signals.length?x.signals.map(g=>`<div class="sig ${g.strength}"><span class="k">${STR[g.strength]}</span><b>${esc(g.title)}</b><span class="d">${esc(g.detail)}${g.rule?` Rule: “${esc(g.rule)}”.`:''}</span></div>`).join(''):'<p class="est">The model found no clear signals.</p>')+
++    `<p class="est">Written by the model from the post text and your rules.</p>`;
++  const s2=`<p class="est">Your rules, checked against this post.</p>`+
++    (x.matched_rules.length?x.matched_rules.map(r=>{const[t,c]=REL[r.relation]||REL.none;return `<div class="rule"><span class="t">${esc(r.rule)}<small>${esc(LVT[lvl[r.rule]]||'')}${r.note?'. '+esc(r.note):''}</small></span><span class="tag ${c}">${t}</span></div>`}).join(''):'<p>This feed has no rules, so only its sources and ranking apply.</p>')+
++    `<div class="sub">Sources</div><p>${(fa.sources||[]).length?esc(fa.sources.join(', ')):'No sources recorded.'}</p><p class="est">The stored feed doesn’t say which source brought in this post.</p>`+
++    (rec.length?`<div class="sub">Also recorded for this post</div><p>${rec.map(([k,v])=>`<span class="tag">${esc(nice(k))} ${esc(v)}</span>`).join('')}</p>`:'');
++  const s3=`<div class="verdict">${VERDICT[x.without.verdict]}</div><p>${esc(x.without.text)}</p>`+
++    (x.without.depends_on.length?`<p>${x.without.depends_on.map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</p>`:'')+
++    `<p class="est">A model estimate, not a test. The generator doesn’t store per-post scores, so nothing here was re-run.</p>`+ranking;
++  return sec('01','Why was this post recommended?',s1,true)+sec('02','Which features does it match?',s2)+sec('03','Without these features, would it still appear?',s3);
++}
++async function openDialog(uri){
++  closePop();const dlg=$('dlg');
++  $('dlgBody').innerHTML='<p class="empty-s" style="padding-top:16px">Reading the post…</p>';
++  if(!dlg.open)dlg.showModal();
++  try{$('dlgBody').innerHTML=dialogHTML(await getExplain(uri))}
++  catch(e){$('dlgBody').innerHTML='<p class="err" style="padding-top:16px">'+esc(e.message)+'</p>'}
++}
++$('dlgClose').onclick=()=>$('dlg').close();
++$('dlg').addEventListener('click',e=>{if(e.target===$('dlg'))$('dlg').close()});
++document.addEventListener('click',e=>{
++  const t=e.target,btn=t.closest&&t.closest('.explain');
++  if(btn){openPop(btn);return}
++  if(t.dataset&&t.dataset.popx!==undefined){closePop();return}
++  if(t.dataset&&t.dataset.full){openDialog(t.dataset.full);return}
++  if(!(t.closest&&t.closest('.pop')))closePop();
++});
++document.addEventListener('keydown',e=>{if(e.key==='Escape')closePop()});
++
++init();
++</script>
++</body>
++</html>

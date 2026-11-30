@@ -571,6 +571,10 @@ def _get_redirect_origin() -> str:
     return allowed.replace("://localhost", "://127.0.0.1")
 
 
+# Where users land after Bluesky OAuth. Set FRONTEND_PATH=/app to use the bundled frontend.
+FRONTEND_PATH = os.environ.get('FRONTEND_PATH', '/feeds')
+
+
 @app.route('/api/oauth/callback', methods=['GET'])
 def oauth_callback():
     """Handle the OAuth callback from the PDS after user authorization."""
@@ -584,7 +588,7 @@ def oauth_callback():
 
     if error:
         logger.warning(f"OAuth callback error: {error}")
-        return flask_redirect(f"{redirect_origin}/?error=oauth_denied")
+        return flask_redirect(f"{redirect_origin}{FRONTEND_PATH}?error=oauth_denied")
 
     if not code or not state:
         return jsonify({'error': 'Missing code or state'}), 400
@@ -662,13 +666,244 @@ def oauth_callback():
         if is_new_user:
             redirect_params['signup'] = 'true'
 
-        redirect_url = f"{redirect_origin}/feeds?{urlencode(redirect_params)}"
+        redirect_url = f"{redirect_origin}{FRONTEND_PATH}?{urlencode(redirect_params)}"
 
         resp = flask_redirect(redirect_url)
         return _set_session_cookie(resp, session_token)
     except Exception as e:
         logger.error(f"OAuth callback error: {e}", exc_info=True)
-        return flask_redirect(f"{redirect_origin}/?error=oauth_failed")
+        return flask_redirect(f"{redirect_origin}{FRONTEND_PATH}?error=oauth_failed")
+
+
+# ---- Hosted frontend + hydrated feed posts ----
+_FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'static_frontend')
+
+
+@app.route('/app', methods=['GET'])
+def hosted_frontend():
+    """Serve the bundled single-file frontend (same origin as the API, so cookies and OAuth just work)."""
+    from flask import send_from_directory
+    return send_from_directory(_FRONTEND_DIR, 'index.html')
+
+
+@app.route('/api/user/feeds/<feed_id>/posts', methods=['GET', 'OPTIONS'])
+@require_auth
+def get_feed_posts(user, feed_id):
+    """Return a generated feed's posts, already hydrated, for custom frontends.
+
+    Same stored ranking that getFeedSkeleton serves to the Bluesky app, but with full post
+    views attached, plus any scalar per-post fields the generator stored (as `meta`).
+    """
+    import requests as _rq
+    try:
+        feed = UserFeeds.get_or_none((UserFeeds.id == feed_id) & (UserFeeds.user == user))
+        if not feed:
+            return jsonify({'error': 'Feed not found'}), 404
+        limit = max(1, min(request.args.get('limit', 25, type=int), 50))
+        start = max(0, request.args.get('cursor', 0, type=int))
+        row = UserFeed.select().where(
+            (UserFeed.user == user) & ((UserFeed.name == feed.id) | (UserFeed.name == 'personal'))
+        ).order_by(UserFeed.updated_at.desc()).first()
+        if not row:
+            return jsonify({'posts': [], 'total': 0, 'generated_at': None, 'cursor': None})
+        data = row.get_posts()
+        items = data.get('posts', []) if isinstance(data, dict) else (data or [])
+        generated_at = data.get('generated_at') if isinstance(data, dict) else None
+        page = items[start:start + limit]
+        uris, meta = [], {}
+        for it in page:
+            u = it.get('uri') if isinstance(it, dict) else it
+            if not isinstance(u, str):
+                continue
+            uris.append(u)
+            if isinstance(it, dict):
+                meta[u] = {k: v for k, v in it.items()
+                           if k != 'uri' and isinstance(v, (str, int, float, bool)) and len(str(v)) < 300}
+        hydrated = {}
+        for i in range(0, len(uris), 25):
+            r = _rq.get('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts',
+                        params=[('uris', u) for u in uris[i:i + 25]], timeout=15)
+            if r.ok:
+                for p in r.json().get('posts', []):
+                    hydrated[p['uri']] = p
+        out = [{'post': hydrated[u], 'meta': meta.get(u, {})} for u in uris if u in hydrated]
+        nxt = start + limit
+        return jsonify({'posts': out, 'total': len(items), 'generated_at': generated_at,
+                        'cursor': str(nxt) if nxt < len(items) else None})
+    except Exception as e:
+        logger.error(f"Error fetching feed posts: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to fetch feed posts'}), 500
+
+
+_EXPLAIN_CACHE = {}
+
+_EXPLAIN_SYSTEM = (
+    "You explain why one post appears in a user's custom social media feed. "
+    "The feed is built from rules the user wrote themselves, not from their clicks. "
+    "Be concrete and plain. Ground every claim in the post text and the rules given. "
+    "Never claim to know the exact internal score or the user's behaviour. "
+    "Reply with JSON only, in this shape: "
+    '{"story": "one sentence, at most 25 words, saying what the post is about",'
+    ' "themes": [{"name": "1-2 words", "pct": 0-100}] (exactly 3, how strongly each theme shows in the post),'
+    ' "signals": [{"strength": "strong|medium|supporting", "title": "at most 6 words",'
+    ' "detail": "at most 25 words", "rule": "exact rule text it relates to, or null"}] (2 to 4),'
+    ' "matched_rules": [{"rule": "exact rule text", "relation": "matches|conflicts|none",'
+    ' "note": "at most 15 words"}] (one entry per rule given),'
+    ' "without": {"verdict": "likely|unlikely|uncertain",'
+    ' "text": "at most 40 words: if the matching rules were removed, would this post probably still appear?",'
+    ' "depends_on": ["up to 3 short phrases"]}}'
+)
+
+
+def _clean_explanation(raw, rule_texts):
+    """Validate and clamp the model's explanation so the frontend can trust its shape."""
+    def clip(v, n):
+        return str(v or '').strip()[:n]
+
+    themes = []
+    for t in (raw.get('themes') or [])[:4]:
+        try:
+            pct = max(0, min(100, int(round(float(t.get('pct', 0))))))
+        except Exception:
+            continue
+        name = clip(t.get('name'), 30)
+        if name:
+            themes.append({'name': name, 'pct': pct})
+
+    signals = []
+    for g in (raw.get('signals') or [])[:4]:
+        strength = g.get('strength') if g.get('strength') in ('strong', 'medium', 'supporting') else 'supporting'
+        rule = g.get('rule') if g.get('rule') in rule_texts else None
+        title = clip(g.get('title'), 80)
+        if title:
+            signals.append({'strength': strength, 'title': title, 'detail': clip(g.get('detail'), 240), 'rule': rule})
+
+    by_rule = {}
+    for m in raw.get('matched_rules') or []:
+        if m.get('rule') in rule_texts and m['rule'] not in by_rule:
+            rel = m.get('relation') if m.get('relation') in ('matches', 'conflicts', 'none') else 'none'
+            by_rule[m['rule']] = {'rule': m['rule'], 'relation': rel, 'note': clip(m.get('note'), 160)}
+    rules_out = [by_rule.get(t, {'rule': t, 'relation': 'none', 'note': ''}) for t in rule_texts]
+
+    w = raw.get('without') or {}
+    verdict = w.get('verdict') if w.get('verdict') in ('likely', 'unlikely', 'uncertain') else 'uncertain'
+    return {
+        'story': clip(raw.get('story'), 240),
+        'themes': themes[:3],
+        'signals': signals,
+        'matched_rules': rules_out,
+        'without': {
+            'verdict': verdict,
+            'text': clip(w.get('text'), 360),
+            'depends_on': [clip(d, 60) for d in (w.get('depends_on') or [])[:3] if clip(d, 60)],
+        },
+    }
+
+
+@app.route('/api/user/feeds/<feed_id>/posts/explain', methods=['POST', 'OPTIONS'])
+@limiter.limit("20 per minute")
+@require_auth
+def explain_feed_post(user, feed_id):
+    """Explain why one post is in a generated feed.
+
+    `facts` are things the server really has: the post's stored position, the ranking weights used,
+    candidate counts, and the post's own stats. `explanation` is a model's judgement of the post against
+    the feed's rules and sources. It is an estimate, not the stored score (the generator doesn't keep one).
+    """
+    import json as _json
+    import requests as _rq
+    from datetime import datetime, timezone
+    from server import config as _cfg
+    from server.curator_agent import _get_openai_client
+    try:
+        uri = (request.get_json(silent=True) or {}).get('uri')
+        if not isinstance(uri, str) or not uri.startswith('at://'):
+            return jsonify({'error': 'A post uri is required'}), 400
+        feed = UserFeeds.get_or_none((UserFeeds.id == feed_id) & (UserFeeds.user == user))
+        if not feed:
+            return jsonify({'error': 'Feed not found'}), 404
+        row = UserFeed.select().where(
+            (UserFeed.user == user) & ((UserFeed.name == feed.id) | (UserFeed.name == 'personal'))
+        ).order_by(UserFeed.updated_at.desc()).first()
+        if not row:
+            return jsonify({'error': 'This feed has not been generated yet'}), 404
+        data = row.get_posts()
+        items = data.get('posts', []) if isinstance(data, dict) else (data or [])
+        info = data if isinstance(data, dict) else {}
+        idx = next((i for i, it in enumerate(items)
+                    if (it.get('uri') if isinstance(it, dict) else it) == uri), None)
+        if idx is None:
+            return jsonify({'error': 'That post is not in this feed'}), 404
+        rec = items[idx] if isinstance(items[idx], dict) else {}
+
+        cache_key = (str(feed.id), uri, info.get('generated_at'))
+        if cache_key in _EXPLAIN_CACHE:
+            return jsonify(_EXPLAIN_CACHE[cache_key])
+
+        prefs = feed.get_preferences() or {}
+        rules = []
+        for key in ('preferences', 'exclusions'):
+            for r in prefs.get(key, []) or []:
+                if r.get('enabled', True) and r.get('content'):
+                    rules.append({'text': str(r['content'])[:300], 'level': r.get('importance')})
+        sources = [s.label for s in FeedSources.select().where(FeedSources.feed == feed).order_by(FeedSources.order_index)
+                   if getattr(s, 'is_enabled', True)]
+
+        post = {}
+        r = _rq.get('https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts', params=[('uris', uri)], timeout=15)
+        if r.ok and r.json().get('posts'):
+            post = r.json()['posts'][0]
+        record = post.get('record') or {}
+        text = (record.get('text') or '')[:1200]
+        alts = [im.get('alt', '') for im in ((post.get('embed') or {}).get('images') or [])][:4]
+        created = record.get('createdAt') or post.get('indexedAt')
+        age_hours = None
+        try:
+            age_hours = round((datetime.now(timezone.utc) - datetime.fromisoformat(created.replace('Z', '+00:00'))).total_seconds() / 3600, 1)
+        except Exception:
+            pass
+        likes, reposts, replies = post.get('likeCount') or 0, post.get('repostCount') or 0, post.get('replyCount') or 0
+
+        facts = {
+            'position': idx + 1, 'total': len(items),
+            'weights': info.get('ranking_weights'),
+            'total_candidates': info.get('total_candidates'), 'filtered_candidates': info.get('filtered_candidates'),
+            'generated_at': info.get('generated_at'),
+            'age_hours': age_hours, 'likes': likes, 'reposts': reposts, 'replies': replies,
+            'engagement': likes + 3 * reposts + 2 * replies,
+            'rules': rules, 'sources': sources,
+            'recorded': {k: v for k, v in list(rec.items())[:12]
+                         if k != 'uri' and isinstance(v, (str, int, float, bool)) and len(str(v)) < 200},
+        }
+
+        explanation, error = None, None
+        try:
+            client = _get_openai_client()
+            resp = client.chat.completions.create(
+                model=_cfg.MODEL_NAME, temperature=0.2, response_format={'type': 'json_object'},
+                messages=[
+                    {'role': 'system', 'content': _EXPLAIN_SYSTEM},
+                    {'role': 'user', 'content': _json.dumps({
+                        'feed_name': feed.name, 'rules': rules, 'sources': sources,
+                        'post': {'author': (post.get('author') or {}).get('handle'), 'text': text,
+                                 'image_alt_text': alts, 'age_hours': age_hours,
+                                 'likes': likes, 'reposts': reposts, 'replies': replies},
+                        'position_in_feed': idx + 1, 'feed_size': len(items)})},
+                ])
+            explanation = _clean_explanation(_json.loads(resp.choices[0].message.content), [x['text'] for x in rules])
+        except Exception as e:
+            logger.warning(f"Explain model call failed: {e}")
+            error = 'The model explanation is unavailable right now.'
+
+        out = {'facts': facts, 'explanation': explanation, 'estimated': True, 'explanation_error': error}
+        if explanation:
+            if len(_EXPLAIN_CACHE) > 500:
+                _EXPLAIN_CACHE.clear()
+            _EXPLAIN_CACHE[cache_key] = out
+        return jsonify(out)
+    except Exception as e:
+        logger.error(f"Error explaining post: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to explain this post'}), 500
 
 
 # User preferences endpoints

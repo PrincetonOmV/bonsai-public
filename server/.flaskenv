@@ -4,7 +4,7 @@ FLASK_RUN_HOST=127.0.0.1
 
 # Required by server/config.py for local dev
 HOSTNAME=127.0.0.1
-FEED_URI=at://did:plc:jfw3qnnuwdqolwk3kxrfbkpq/app.bsky.feed.generator/myfeedbuilder
+FEED_URI=at://did:plc:afrq44bvbpqcoy62xp3vy2et/app.bsky.feed.generator/bonsailocal
 
 # Scheduler Configuration
 # Set to 'true' to enable automatic feed generation
